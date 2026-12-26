@@ -13,6 +13,32 @@ import {
 // @ts-ignore - lz4js has no types
 import * as lz4 from 'lz4js';
 
+// --- Wire type hints ---
+// JS numbers and object keys lose the msgpack type they were read from. The hints
+// mirror the decoded structure and record what must be restored when saving:
+// 'f32' for float32 values, and whether a map used integer keys.
+export type WireHint =
+  | 'f32'
+  | { items: (WireHint | undefined)[]; tag?: number }
+  | { entries: Record<string, WireHint | undefined>; intKeys: boolean };
+
+// DataManager maps keyed by an integer enum. Listed explicitly so that saves already
+// written with string keys by older versions of this editor are repaired on export.
+const DM_INT_KEY_MAPS = new Set([DM_NAME_TO_KEY['DayPreviosulyUsedStructures']]);
+
+const isIntegerKey = (key: string): boolean =>
+  /^(0|-?[1-9]\d*)$/.test(key) && Number.isSafeInteger(Number(key));
+
+function itemHint(hint: WireHint | undefined, arr: any[], index: number): WireHint | undefined {
+  if (!hint || hint === 'f32' || !('items' in hint)) return undefined;
+  // Positions are only comparable while the array still has its original shape. Without
+  // a hint, floats fall back to int/float64, which the game also accepts; a wrong
+  // float32 in an integer field would not be.
+  if (hint.items.length !== arr.length) return undefined;
+  if (hint.tag !== undefined && hint.tag !== arr[0]) return undefined;
+  return hint.items[index];
+}
+
 // --- Custom MsgPack Decoder ---
 // Preserves float32 vs float64 distinction for round-trip fidelity
 
@@ -20,6 +46,8 @@ class MpDecoder {
   private data: Uint8Array;
   private pos: number;
   private view: DataView;
+  // Hint for the value returned by the most recent decode() call
+  hint: WireHint | undefined;
 
   constructor(data: Uint8Array) {
     this.data = data;
@@ -38,6 +66,7 @@ class MpDecoder {
   }
 
   decode(): any {
+    this.hint = undefined;
     const b = this.u8();
 
     // Positive fixint (0x00-0x7f)
@@ -71,6 +100,7 @@ class MpDecoder {
       case 0xca: {
         const v = this.view.getFloat32(this.pos);
         this.pos += 4;
+        this.hint = 'f32';
         return v;
       }
       case 0xcb: {
@@ -118,19 +148,31 @@ class MpDecoder {
 
   private decodeArray(n: number): any[] {
     const arr: any[] = new Array(n);
+    const items: (WireHint | undefined)[] = new Array(n);
     for (let i = 0; i < n; i++) {
       arr[i] = this.decode();
+      items[i] = this.hint;
     }
+    // Polymorphic values are stored as [type id, fields]
+    const isUnion = n === 2 && Number.isInteger(arr[0]) && items[0] === undefined && Array.isArray(arr[1]);
+    this.hint = items.some(item => item !== undefined)
+      ? { items, ...(isUnion ? { tag: arr[0] } : {}) }
+      : undefined;
     return arr;
   }
 
   private decodeMap(n: number): Record<string, any> {
     const map: Record<string, any> = {};
+    const entries: Record<string, WireHint | undefined> = {};
+    let intKeys = n > 0;
     for (let i = 0; i < n; i++) {
       const key = this.decode();
       const val = this.decode();
       map[String(key)] = val;
+      entries[String(key)] = this.hint;
+      if (typeof key !== 'number') intKeys = false;
     }
+    this.hint = n > 0 ? { entries, intKeys } : undefined;
     return map;
   }
 
@@ -534,7 +576,7 @@ function lz4CompressBlock(src: Uint8Array): Uint8Array {
 // - Each blob is LZ4-compressed msgpack data
 // - Concatenated decompressed data = single array16(1395) = DataManager state
 
-export function decodeMpSave(decrypted: Uint8Array): { data: Record<string, any>; rawArray: any[]; outerStructure: any } {
+export function decodeMpSave(decrypted: Uint8Array): { data: Record<string, any>; rawArray: any[]; wireHints?: WireHint; outerStructure: any } {
   // Step 1: Outer msgpack unpack
   const outer = decode(decrypted) as any[];
 
@@ -570,19 +612,20 @@ export function decodeMpSave(decrypted: Uint8Array): { data: Record<string, any>
   // Step 5: Decode inner msgpack (the DataManager array)
   const innerDecoder = new MpDecoder(combined);
   const rawArray = innerDecoder.decode() as any[];
+  const wireHints = innerDecoder.hint;
 
   // Step 6: Convert array to JSON-like object
   const data = mpArrayToJsonObject(rawArray);
 
-  return { data, rawArray, outerStructure: { sizes, blockCount: blobs.length } };
+  return { data, rawArray, wireHints, outerStructure: { sizes, blockCount: blobs.length } };
 }
 
-export function encodeMpSave(data: Record<string, any>, originalRawArray?: any[]): Uint8Array {
+export function encodeMpSave(data: Record<string, any>, originalRawArray?: any[], wireHints?: WireHint): Uint8Array {
   // Step 1: Convert JSON-like object back to array
   const rawArray = jsonObjectToMpArray(data, originalRawArray);
 
   // Step 2: Encode inner msgpack
-  const innerBytes = encodeDataManagerArray(rawArray);
+  const innerBytes = encodeDataManagerArray(rawArray, wireHints);
 
   // Step 3: Split into LZ4 blocks
   // MessagePack-CSharp uses ~32KB blocks (MaxBlockSize = 32 * 1024 = 32768)
@@ -703,108 +746,86 @@ function jsonObjectToMpArray(obj: Record<string, any>, originalArray?: any[]): a
 
 // Encode a DataManager array to msgpack bytes
 // Uses float32 for fields that are C# float, float64 for double
-function encodeDataManagerArray(arr: any[]): Uint8Array {
+function encodeDataManagerArray(arr: any[], hints?: WireHint): Uint8Array {
   const enc = new MpEncoder();
   enc.encodeArrayHeader(arr.length);
   for (let i = 0; i < arr.length; i++) {
+    const hint = itemHint(hints, arr, i);
     if (DM_FOLLOWER_LIST_KEYS.has(i) && Array.isArray(arr[i])) {
-      encodeFollowerList(enc, arr[i]);
+      encodeFollowerList(enc, arr[i], hint);
     } else if (DM_ITEM_LIST_KEYS.has(i) && Array.isArray(arr[i])) {
-      encodeItemList(enc, arr[i]);
+      encodeItemList(enc, arr[i], hint);
     } else if ((i === 493 || i === 1199) && Array.isArray(arr[i])) {
       // Single FollowerInfo fields (MidasFollowerInfo, FollowerForSale)
-      encodeFollowerArray(enc, arr[i]);
+      encodeFollowerArray(enc, arr[i], hint);
     } else {
-      encodeValue(enc, arr[i], DM_FLOAT32_KEYS.has(i));
+      encodeValue(enc, arr[i], DM_FLOAT32_KEYS.has(i), hint, DM_INT_KEY_MAPS.has(i));
     }
   }
   return enc.toUint8Array();
 }
 
-function encodeFollowerList(enc: MpEncoder, list: any[]): void {
+function encodeFollowerList(enc: MpEncoder, list: any[], hints?: WireHint): void {
   enc.encodeArrayHeader(list.length);
-  for (const follower of list) {
+  list.forEach((follower, i) => {
+    const hint = itemHint(hints, list, i);
     if (Array.isArray(follower)) {
-      encodeFollowerArray(enc, follower);
+      encodeFollowerArray(enc, follower, hint);
     } else {
-      encodeValue(enc, follower);
+      encodeValue(enc, follower, false, hint);
     }
-  }
+  });
 }
 
-function encodeFollowerArray(enc: MpEncoder, arr: any[]): void {
+function encodeFollowerArray(enc: MpEncoder, arr: any[], hints?: WireHint): void {
   enc.encodeArrayHeader(arr.length);
   for (let i = 0; i < arr.length; i++) {
+    const hint = itemHint(hints, arr, i);
     if (FI_THOUGHT_LIST_KEYS.has(i) && Array.isArray(arr[i])) {
-      enc.encodeArrayHeader(arr[i].length);
-      for (const t of arr[i]) {
-        if (Array.isArray(t)) {
-          encodeGenericArray(enc, t);
-        } else {
-          encodeValue(enc, t);
-        }
-      }
+      encodeItemList(enc, arr[i], hint);
     } else if ((FI_ITEM_LIST_KEYS.has(i)) && Array.isArray(arr[i])) {
-      encodeItemList(enc, arr[i]);
+      encodeItemList(enc, arr[i], hint);
     } else if (FI_REL_LIST_KEYS.has(i) && Array.isArray(arr[i])) {
-      enc.encodeArrayHeader(arr[i].length);
-      for (const r of arr[i]) {
-        if (Array.isArray(r)) {
-          encodeGenericArray(enc, r);
-        } else {
-          encodeValue(enc, r);
-        }
-      }
+      encodeItemList(enc, arr[i], hint);
     } else {
-      encodeValue(enc, arr[i], FI_FLOAT32_KEYS.has(i));
+      encodeValue(enc, arr[i], FI_FLOAT32_KEYS.has(i), hint);
     }
   }
 }
 
-function encodeItemList(enc: MpEncoder, list: any[]): void {
+function encodeItemList(enc: MpEncoder, list: any[], hints?: WireHint): void {
   enc.encodeArrayHeader(list.length);
-  for (const item of list) {
-    if (Array.isArray(item)) {
-      encodeGenericArray(enc, item);
-    } else {
-      encodeValue(enc, item);
-    }
-  }
+  list.forEach((item, i) => encodeValue(enc, item, false, itemHint(hints, list, i)));
 }
 
-function encodeGenericArray(enc: MpEncoder, arr: any[]): void {
-  enc.encodeArrayHeader(arr.length);
-  for (const v of arr) {
-    encodeValue(enc, v);
-  }
-}
-
-function encodeValue(enc: MpEncoder, v: any, useFloat32 = false): void {
+function encodeValue(enc: MpEncoder, v: any, useFloat32 = false, hint?: WireHint, forceIntKeys = false): void {
   if (v === null || v === undefined) {
     enc.encodeNil();
   } else if (typeof v === 'boolean') {
     enc.encodeBool(v);
   } else if (typeof v === 'number') {
-    enc.encodeNumber(v, useFloat32);
+    enc.encodeNumber(v, useFloat32 || hint === 'f32');
   } else if (typeof v === 'string') {
     enc.encodeStr(v);
   } else if (v instanceof Uint8Array) {
     enc.encodeBin(v);
   } else if (Array.isArray(v)) {
     enc.encodeArrayHeader(v.length);
-    for (const item of v) {
-      encodeValue(enc, item);
-    }
+    v.forEach((item, i) => encodeValue(enc, item, false, itemHint(hint, v, i)));
   } else if (typeof v === 'object') {
     if ('_ext' in v && '_data' in v) {
       const data = v._data instanceof Uint8Array ? v._data : new Uint8Array(v._data);
       enc.encodeExt(v._ext, data);
     } else {
       const keys = Object.keys(v);
+      const mapHint = hint && hint !== 'f32' && 'entries' in hint ? hint : undefined;
+      // A map with no recorded key type (it was empty or is new) holds enum keys if they look like integers
+      const intKeys = (forceIntKeys || !mapHint || mapHint.intKeys) && keys.every(isIntegerKey);
       enc.encodeMapHeader(keys.length);
       for (const key of keys) {
-        enc.encodeStr(key);
-        encodeValue(enc, v[key]);
+        if (intKeys) enc.encodeInt(Number(key));
+        else enc.encodeStr(key);
+        encodeValue(enc, v[key], false, mapHint?.entries[key]);
       }
     }
   } else {
