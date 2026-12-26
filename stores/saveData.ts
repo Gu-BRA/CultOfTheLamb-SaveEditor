@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import type { Follower, JsonSaveFile } from '~/types/save';
-import { decodeMpSave, encodeMpSave, isDecryptedMp } from '~/utils/mp-codec';
+import { decodeMpSave, encodeMpSave, isDecryptedMp, type WireHint } from '~/utils/mp-codec';
 
 export type SaveFormat = 'json' | 'mp' | 'zb';
 
@@ -9,6 +9,8 @@ export const useSaveData = defineStore('saveData', () => {
   const fileData = useState<{ name: string; encrypted: boolean; format: SaveFormat }>();
   // Preserved raw MP array for round-trip fidelity (only set for .mp files)
   const mpRawArray = useState<any[] | null>();
+  // Original msgpack number and map key types, restored when exporting .mp files
+  const mpWireHints = shallowRef<WireHint>();
 
   const setSaveData = (newSaveData: any) => {
     saveData.value = newSaveData;
@@ -105,9 +107,11 @@ export const useSaveData = defineStore('saveData', () => {
     if (isDecryptedMp(decrypted)) {
       const result = decodeMpSave(decrypted);
       mpRawArray.value = result.rawArray;
+      mpWireHints.value = result.wireHints;
       setSaveData(result.data);
     } else {
       mpRawArray.value = null;
+      mpWireHints.value = undefined;
       setSaveData(JSON.parse(new TextDecoder().decode(decrypted)));
     }
   };
@@ -119,7 +123,7 @@ export const useSaveData = defineStore('saveData', () => {
     let payload: Uint8Array;
 
     if (format === 'mp') {
-      payload = encodeMpSave(saveData.value as any, mpRawArray.value ?? undefined);
+      payload = encodeMpSave(saveData.value as any, mpRawArray.value ?? undefined, mpWireHints.value);
     } else {
       payload = new TextEncoder().encode(JSON.stringify(saveData.value));
     }
